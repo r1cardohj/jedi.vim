@@ -1,9 +1,9 @@
 " autoload/jedi.vim - Core jedi integration
 
-" The Jedi server runs as a background Vim job.  Individual requests are sent
-" synchronously via ch_evalexpr(), which keeps the MVP simple and reliable.
-" The synchronous calls return quickly for typical Python files; the server
-" itself stays alive across requests.
+" The Jedi server runs as a background Vim job.  Completion and signature
+" requests are sent asynchronously via ch_sendexpr(); on-demand commands
+" (goto, doc, sync omni completion) use ch_evalexpr().  The server drops
+" superseded requests, so a burst of keystrokes only costs one jedi call.
 
 " Guard against missing global defaults (e.g. autoload called before plugin).
 if !exists('g:jedi#enabled')
@@ -13,7 +13,7 @@ if !exists('g:jedi#virtual_env')
     let g:jedi#virtual_env = ''
 endif
 if !exists('g:jedi#completeopt')
-    let g:jedi#completeopt = 'menuone,noselect,preview'
+    let g:jedi#completeopt = 'menuone,noselect'
 endif
 if !exists('g:jedi#signature_delay')
     let g:jedi#signature_delay = 100
@@ -64,6 +64,10 @@ function! jedi#init() abort
 
     call jedi#ensure_running()
 
+    " Let the server load jedi's builtins/stub caches in the background so the
+    " first completion does not pay for it.
+    call s:rpc_async('warmup', s:current_context(), {resp -> 0})
+
     setlocal omnifunc=jedi#complete
     if !empty(g:jedi#completeopt)
         execute 'setlocal completeopt=' . g:jedi#completeopt
@@ -78,6 +82,12 @@ function! jedi#init() abort
 
     " Auto completion as you type (see g:jedi#autocomplete).
     autocmd TextChangedI <buffer> call <SID>on_text_changed()
+
+    " Documentation for the completion item under the cursor.
+    if exists('##CompleteChanged')
+        autocmd CompleteChanged <buffer> call <SID>on_complete_changed()
+        autocmd CompleteDone <buffer> call <SID>on_complete_done()
+    endif
 
     " Auto call-signature popup while typing arguments.
     inoremap <silent> <buffer> ( (<C-R>=jedi#signature_trigger()<CR>
@@ -302,19 +312,16 @@ function! jedi#complete(findstart, base) abort
     if a:findstart
         let l:line = getline('.')
         let l:col = col('.')
-        call writefile(['findstart col=' . l:col . ' line=' . l:line], '/tmp/jedi_complete_log.txt', 'a')
 
         " findstart must return a 0-based byte offset (see :h complete-functions);
         " the text between it and the cursor is replaced by the chosen match.
         if l:col > 1 && l:line[l:col - 2] ==# '.'
             let s:complete_startcol = l:col - 1
-            call writefile(['findstart dot-after start=' . (l:col - 1)], '/tmp/jedi_complete_log.txt', 'a')
             return l:col - 1
         endif
 
         if l:col > 1 && l:line[l:col - 1] ==# '.'
             let s:complete_startcol = l:col
-            call writefile(['findstart dot-on start=' . l:col], '/tmp/jedi_complete_log.txt', 'a')
             return l:col
         endif
 
@@ -323,7 +330,6 @@ function! jedi#complete(findstart, base) abort
             let l:start -= 1
         endwhile
         let s:complete_startcol = l:start
-        call writefile(['findstart keyword start=' . l:start], '/tmp/jedi_complete_log.txt', 'a')
         return l:start
     endif
 
@@ -350,7 +356,6 @@ function! jedi#complete(findstart, base) abort
     " s:complete_startcol is a 0-based byte offset; jedi also uses 0-based columns.
     let l:jedi_col = l:startcol + len(l:base)
     let l:ctx.column = l:jedi_col
-    call writefile(['complete(0) startcol=' . l:startcol . ' base=' . l:base . ' jedi_col=' . l:jedi_col . ' line=' . l:line . ' col=' . col('.')], '/tmp/jedi_complete_log.txt', 'a')
 
     try
         let l:result = s:rpc('complete', l:ctx)
@@ -364,14 +369,26 @@ function! jedi#complete(findstart, base) abort
     return s:complete_items(l:result)
 endfunction
 
-" Convert a list of jedi completion dicts into Vim completion items.
+" Convert a completion response into Vim completion items.
 " Shared by the synchronous omnifunc and the asynchronous completion path.
+" Also remembers the response sequence so documentation can be fetched later.
 function! s:complete_items(result) abort
-    if type(a:result) != v:t_list
+    if type(a:result) == v:t_dict
+        if has_key(a:result, 'superseded')
+            return []
+        endif
+        let s:last_complete_seq = get(a:result, 'seq', -1)
+        let l:items = get(a:result, 'items', [])
+    elseif type(a:result) == v:t_list
+        let l:items = a:result
+    else
         return []
     endif
-    let l:items = []
-    for l:item in a:result
+    if type(l:items) != v:t_list
+        return []
+    endif
+    let l:out = []
+    for l:item in l:items
         if type(l:item) != v:t_dict
             continue
         endif
@@ -383,12 +400,11 @@ function! s:complete_items(result) abort
             \ 'word': l:word,
             \ 'abbr': get(l:item, 'abbr', l:word),
             \ 'menu': get(l:item, 'menu', ''),
-            \ 'info': get(l:item, 'info', ''),
             \ 'kind': s:map_kind(get(l:item, 'kind', '')),
         \ }
-        call add(l:items, l:entry)
+        call add(l:out, l:entry)
     endfor
-    return l:items
+    return l:out
 endfunction
 
 function! s:map_kind(kind) abort
@@ -490,6 +506,119 @@ function! s:on_completions(seq, response) abort
         return
     endif
     call complete(s:comp_pos[3] + 1, l:items)
+endfunction
+
+" Documentation popup -------------------------------------------------------
+
+" Fetch the docstring of the selected completion item and show it in a
+" popup; only the selected item's docstring is ever computed.
+
+let s:doc_popup = v:null
+let s:doc_timer = v:null
+let s:doc_req_seq = 0
+let s:last_complete_seq = -1
+
+function! s:on_complete_changed() abort
+    if !pumvisible() || !exists('*complete_info')
+        call s:close_doc_popup()
+        return
+    endif
+    let l:info = complete_info(['selected'])
+    if empty(l:info) || get(l:info, 'selected', -1) < 0
+        call s:close_doc_popup()
+        return
+    endif
+    call s:cancel_doc_timer()
+    let l:index = l:info.selected
+    let s:doc_timer = timer_start(30, {-> s:request_doc(l:index)})
+endfunction
+
+function! s:on_complete_done() abort
+    call s:cancel_doc_timer()
+    call s:close_doc_popup()
+endfunction
+
+function! s:cancel_doc_timer() abort
+    if s:doc_timer isnot v:null
+        call timer_stop(s:doc_timer)
+        let s:doc_timer = v:null
+    endif
+endfunction
+
+function! s:request_doc(index) abort
+    let s:doc_timer = v:null
+    if s:last_complete_seq < 0
+        return
+    endif
+    let s:doc_req_seq += 1
+    call s:rpc_async('complete_doc',
+        \ {'seq': s:last_complete_seq, 'index': a:index},
+        \ function('s:on_doc_result', [s:doc_req_seq]))
+endfunction
+
+function! s:on_doc_result(req_seq, response) abort
+    if a:req_seq != s:doc_req_seq || !pumvisible()
+        return
+    endif
+    if type(a:response) != v:t_dict || has_key(a:response, 'superseded')
+        return
+    endif
+    let l:doc = get(a:response, 'doc', '')
+    if empty(l:doc)
+        call s:close_doc_popup()
+        return
+    endif
+    call s:show_doc_popup(get(a:response, 'description', 'Documentation'), l:doc)
+endfunction
+
+" Above the cursor line, stacked on top of the signature popup when present.
+function! s:doc_popup_pos() abort
+    let l:top = line('.') - 1
+    if s:sig_popup isnot v:null && index(popup_list(), s:sig_popup) >= 0
+        let l:pos = popup_getpos(s:sig_popup)
+        if !empty(l:pos)
+            let l:top = l:pos.top - 1
+        endif
+    endif
+    if l:top < 1
+        return {'line': 'cursor+1', 'col': 'cursor', 'pos': 'topleft'}
+    endif
+    return {'line': l:top, 'col': 'cursor', 'pos': 'botleft'}
+endfunction
+
+function! s:show_doc_popup(title, text) abort
+    if !exists('*popup_create')
+        return
+    endif
+    let l:lines = split(a:text, "\n")
+    if empty(l:lines)
+        return
+    endif
+    " 'mapping': 0 — every key must keep going to the buffer while typing.
+    let l:opts = extend(s:doc_popup_pos(), {
+        \ 'title': a:title,
+        \ 'border': [],
+        \ 'padding': [0, 1, 0, 1],
+        \ 'wrap': 1,
+        \ 'mapping': 0,
+        \ 'maxwidth': min([80, &columns - 4]),
+        \ 'maxheight': 12,
+    \ })
+    if s:doc_popup isnot v:null && index(popup_list(), s:doc_popup) >= 0
+        call popup_settext(s:doc_popup, l:lines)
+        call popup_setoptions(s:doc_popup, l:opts)
+        return
+    endif
+    let s:doc_popup = popup_create(l:lines, l:opts)
+endfunction
+
+function! s:close_doc_popup() abort
+    if s:doc_popup isnot v:null
+        if index(popup_list(), s:doc_popup) >= 0
+            call popup_close(s:doc_popup)
+        endif
+        let s:doc_popup = v:null
+    endif
 endfunction
 
 " Completion helper for dot-trigger and manual completion.
@@ -757,6 +886,9 @@ endfunction
 function! s:on_signature_result(buf, response) abort
     " Only relevant while still typing in the same buffer.
     if bufnr('%') != a:buf || mode() !~# '^[iR]'
+        return
+    endif
+    if type(a:response) == v:t_dict && has_key(a:response, 'superseded')
         return
     endif
     if type(a:response) != v:t_list || empty(a:response)

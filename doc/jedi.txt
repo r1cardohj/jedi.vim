@@ -54,7 +54,8 @@ g:jedi#virtual_env                                      *g:jedi#virtual_env*
 
 g:jedi#completeopt                                      *g:jedi#completeopt*
     Value used for |completeopt| in Python buffers. Defaults to
-    'menuone,noselect,preview'.
+    'menuone,noselect'. Documentation for a candidate is shown by jedi.vim
+    itself (see |jedi-completion|), not through the |previewwindow|.
 
 g:jedi#python_executable                                *g:jedi#python_executable*
     Python interpreter used to run the jedi server. Defaults to the
@@ -135,7 +136,13 @@ leaving insert mode.
 Completion is asynchronous: typing in insert mode (see
 |g:jedi#autocomplete|) or typing a dot (`.`) schedules a debounced request
 (see |g:jedi#complete_delay|); when the answer arrives the popup menu is
-opened with |complete()| and Vim never blocks waiting for jedi.
+opened with |complete()| and Vim never blocks waiting for jedi. Requests
+that were overtaken by newer input are dropped by the server, so only the
+latest position is computed.
+
+The candidate list carries names only; the docstring for the selected
+candidate is requested separately when the selection changes and shown in
+a popup above the completion menu.
 
 Manual completion with |i_CTRL-X_CTRL-O| is still available; note that the
 |omnifunc| mechanism itself is synchronous, so this path waits for jedi.

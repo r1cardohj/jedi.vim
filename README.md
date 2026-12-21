@@ -96,8 +96,8 @@ let g:jedi#autocomplete = 0
 let g:jedi#complete_delay = 100
 let g:jedi#signature_delay = 100
 
-" Completion menu behavior
-let g:jedi#completeopt = 'menuone,noselect,preview'
+" Completion menu behavior (docs are shown by the plugin in a popup)
+let g:jedi#completeopt = 'menuone,noselect'
 
 " Python running the jedi server
 let g:jedi#python_executable = 'python3'
@@ -210,8 +210,8 @@ let g:jedi#autocomplete = 0
 let g:jedi#complete_delay = 100
 let g:jedi#signature_delay = 100
 
-" 补全菜单行为
-let g:jedi#completeopt = 'menuone,noselect,preview'
+" 补全菜单行为（文档由插件用浮动窗口显示）
+let g:jedi#completeopt = 'menuone,noselect'
 
 " 运行 jedi server 的 Python
 let g:jedi#python_executable = 'python3'

@@ -18,7 +18,7 @@ if !exists('g:jedi#virtual_env')
 endif
 
 if !exists('g:jedi#completeopt')
-    let g:jedi#completeopt = 'menuone,noselect,preview'
+    let g:jedi#completeopt = 'menuone,noselect'
 endif
 
 if !exists('g:jedi#signature_delay')
